@@ -1,0 +1,79 @@
+#!/bin/bash
+# Launches heavy's client as heavy, xcodebuild or swift (the shims are links to this
+# file), and the broker as `heavy broker`. It runs without Node on PATH: it uses the
+# Node that install.sh recorded, and when that is missing it runs commands unqueued.
+set -u
+
+as=${0##*/}
+config="${XDG_CONFIG_HOME:-$HOME/.config}/heavy/node"
+
+# Follow links to this file to find the checkout's src directory.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+src=$(cd "$(dirname "$self")/../src" && pwd -P)
+
+# find_node: sets node to the recorded Node, or the one on PATH, if it can run now.
+find_node() {
+  node=
+  [ ! -r "$config" ] || IFS= read -r node < "$config" || true
+  [[ "$node" = /* && -x "$node" && ! -d "$node" ]] && return
+  node=$(command -v node) || return
+}
+
+# find_tool <name>: prints the first <name> on PATH that isn't a link to this launcher.
+find_tool() {
+  local dir candidate
+  local IFS=:
+  for dir in $PATH; do
+    candidate="$dir/$1"
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    [ -L "$candidate" ] && [ "$(basename "$(readlink "$candidate")")" = heavy ] && continue
+    echo "$candidate"
+    return
+  done
+  return 1
+}
+
+if [ "$as" = heavy ] && [ "${1:-}" = broker ]; then
+  # A login service can start before Node's volume mounts, so wait for it.
+  until find_node; do
+    [ -n "${waited:-}" ] || echo "heavy broker: waiting for Node at ${node:-$config}" >&2
+    waited=1; sleep 5
+  done
+  exec "$node" "$src/broker.ts"
+fi
+if find_node; then
+  HEAVY_AS=$as exec "$node" "$src/client.ts" "$@"
+fi
+
+# Without Node, keep the real tools and `heavy run` working, unqueued.
+case $as in
+  xcodebuild|swift)
+    echo "heavy: Node is unavailable; running without the queue" >&2
+    tool=$(find_tool "$as") || { echo "heavy: can't find the real $as on PATH" >&2; exit 127; }
+    exec "$tool" "$@"
+    ;;
+esac
+if [ "${1:-}" = run ]; then
+  shift
+  while :; do
+    case ${1:-} in
+      --cpu|--priority) shift; [ "$#" -gt 0 ] && shift ;;
+      --screen) shift ;;
+      *) break ;;
+    esac
+  done
+  [ "${1:-}" != -- ] || shift
+  if [ "$#" -gt 0 ]; then
+    echo "heavy: Node is unavailable; running without the queue" >&2
+    exec -- "$@"
+  fi
+fi
+echo "heavy: Node is unavailable; install Node 22.18 or later and rerun install.sh" >&2
+exit 69
